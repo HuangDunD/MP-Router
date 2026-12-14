@@ -4714,11 +4714,16 @@ int main(int argc, char *argv[]) {
         double p95 = all_latencies[static_cast<size_t>(all_latencies.size() * 0.95)];
         double p99 = all_latencies[static_cast<size_t>(all_latencies.size() * 0.99)];
         
+        const auto latency_output_flags = std::cout.flags();
+        const auto latency_output_precision = std::cout.precision();
+        std::cout << std::fixed << std::setprecision(4);
         std::cout << "Latency Statistics (After Warmup):" << std::endl;
         std::cout << "  Average: " << avg << " ms" << std::endl;
         std::cout << "  P50: " << p50 << " ms" << std::endl;
         std::cout << "  P95: " << p95 << " ms" << std::endl;
         std::cout << "  P99: " << p99 << " ms" << std::endl;
+        std::cout.flags(latency_output_flags);
+        std::cout.precision(latency_output_precision);
     } else {
         std::cout << "No transactions recorded after warmup for latency stats." << std::endl;
     }
