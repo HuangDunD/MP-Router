@@ -127,13 +127,14 @@ void YCSB::load_data(pqxx::connection* conn0) {
 }
 
 // Create or replace YCSB stored procedures
-void YCSB::create_ycsb_stored_procedures(pqxx::connection* conn) {
+bool YCSB::create_ycsb_stored_procedures(pqxx::connection* conn, bool mixed) {
     std::cout << "Creating YCSB stored procedures..." << std::endl;
     try {
         pqxx::work txn(*conn);
-        // Create read_user procedure
-        txn.exec(R"(
-            CREATE OR REPLACE FUNCTION ycsb_multi_rw(
+        // Use the same body, not a wrapper: the native call must never invoke
+        // the whitelisted function, and both paths should do identical work.
+        const auto create = [&](const std::string& name) {
+            txn.exec("CREATE OR REPLACE FUNCTION " + name + R"((
                 IN  read_keys  INT[],   -- 待读 key 列表
                 IN  write_keys INT[],   -- 待写 key 列表
                 IN  p_seed BIGINT       -- 确定性生成写入值
@@ -174,11 +175,15 @@ void YCSB::create_ycsb_stored_procedures(pqxx::connection* conn) {
 
             END;
             $$;
-        )");
-
+            )");
+        };
+        create("ycsb_multi_rw");
+        if (mixed) create("ycsb_multi_rw1");
         txn.commit();
         std::cout << "YCSB stored procedures created." << std::endl;
+        return true;
     } catch (const std::exception& e) {
         std::cerr << "Error creating YCSB stored procedures: " << e.what() << std::endl;
+        return false;
     }
 }

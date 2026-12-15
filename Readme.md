@@ -149,6 +149,25 @@ Important options:
 - `--run-seconds <int>`
 - `--skip-load-data`
 
+#### PostgreSQL YCSB: optional Elog mix
+
+Add `--ycsb-elog-pct 50` to a PostgreSQL YCSB stored-procedure run.
+The argument accepts integers from 0 to 100. Omit it for the original
+single-function workload. When enabled, the loader creates two identical
+functions on the same `usertable`. Use `--skip-load-data` only after both
+functions have been created.
+
+Configure Elog on the server and whitelist only
+`public.ycsb_multi_rw(integer[],integer[],bigint)` of the two functions.
+The percentage selects calls to this function; the rest call
+`ycsb_multi_rw1` (native path). The router does not change server settings.
+Each request keeps its assignment across retries. The requested percentage
+is not the percentage of commits protected by the logical log.
+
+The two `YCSB mix (after warmup)` lines report counts, observed shares and
+mean latency by function for the same samples as the overall latency report.
+An empty group has `mean_ms=N/A`.
+
 ### 7.2 Example Run Command
 
 From repository root:

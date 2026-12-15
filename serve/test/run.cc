@@ -23,6 +23,7 @@
 
 #include "smallbank.h"
 #include "ycsb.h"
+#include "ycsb_mix.h"
 #include "tpcc.h"
 #include "common.h"
 #include "btree_search.h"
@@ -1242,7 +1243,11 @@ void run_smallbank_txns_sp(thread_params* params, Logger* logger_) {
     std::cout << "Finished running smallbank transactions via stored procedures." << std::endl;
 }
 
-void run_ycsb_txns_sp(thread_params* params, Logger* logger_) {
+// Select the variant once when launching the worker. The ordinary workload
+// compiles without mix selection or extra counters in its transaction loop.
+template<bool Mixed>
+void run_ycsb_txns_sp(thread_params* params, Logger* logger_,
+                      int elog_pct, ycsb_mix::WorkerStats* mix_stats) {
     // 设置线程名
     pthread_setname_np(pthread_self(), ("dbconsp_n" + std::to_string(params->compute_node_id_connecter)
                                                 + "_t_" + std::to_string(params->thread_id)).c_str());
@@ -1345,6 +1350,11 @@ void run_ycsb_txns_sp(thread_params* params, Logger* logger_) {
             std::vector<bool> rw = txn_entry->ycsb_rw_flags.empty() ?
                 ycsb->get_rw_flags() : txn_entry->ycsb_rw_flags;
             assert(rw.size() == keys.size());
+            // Routing and key selection are complete. Only the SQL entry point
+            // varies; retries of this request use the same function.
+            bool original = true;
+            if constexpr (Mixed)
+                original = ycsb_mix::use_original(tx_id, elog_pct);
 
             std::vector<page_id_t> ctid_ret_page_ids;
 
@@ -1370,8 +1380,11 @@ void run_ycsb_txns_sp(thread_params* params, Logger* logger_) {
                             std::string read_arr = build_array_from_flags(keys, rw, false);
                             std::string write_arr = build_array_from_flags(keys, rw, true);
 
-                            std::string sql = "SELECT id, ctid, txid FROM ycsb_multi_rw(" +
-                                              read_arr + ", " + write_arr + ", " +
+                            const char* query = "SELECT id, ctid, txid FROM ycsb_multi_rw(";
+                            if constexpr (Mixed) {
+                                if (!original) query = "SELECT id, ctid, txid FROM ycsb_multi_rw1(";
+                            }
+                            std::string sql = query + read_arr + ", " + write_arr + ", " +
                                               std::to_string(tx_id) + ")";
                             res = txn.exec(sql);
                             break;
@@ -1419,6 +1432,8 @@ void run_ycsb_txns_sp(thread_params* params, Logger* logger_) {
             double current_time_ms = end_time.tv_sec * 1000.0 + end_time.tv_nsec / 1000000.0;
             if (should_record_after_warmup_latency(database_committed)) {
                 if(params->latency_record) params->latency_record->push_back(exec_time);
+                if constexpr (Mixed)
+                    (original ? mix_stats->original : mix_stats->native).add(exec_time);
                 double latency_start_ms = latency_start_time_ms(txn_entry);
                 record_complete_latency(params, txn_entry, current_time_ms);
                 if (params->virtual_arrival_latency_record && txn_entry->virtual_arrival_time > 0) {
@@ -2068,6 +2083,7 @@ void print_usage(const char* program_name) {
     std::cout << "  --hotspot-prob <prob>       Probability of accessing hot accounts (0.0-1.0) [default: 0.8]" << std::endl;
     std::cout << "  --ycsb-read-pct <pct>       YCSB read percentage: per-op probability in random mode, fixed count in fixed mode (0-100) [default: 90]" << std::endl;
     std::cout << "  --ycsb-txn-length <n>       Number of keys/operations per YCSB transaction [default: 10]" << std::endl;
+    std::cout << "  --ycsb-elog-pct <0-100>     PostgreSQL YCSB mix: % calling ycsb_multi_rw; rest call ycsb_multi_rw1 [default: disabled]" << std::endl;
     std::cout << "  --ycsb-rw-mode <mode>       YCSB read/write mode: random per operation or fixed counts (random|fixed) [default: random]" << std::endl;
     std::cout << "  --btree-read-mode <mode>    B-tree read mode (0=conn0, 1=random) [default: 0]" << std::endl;
     std::cout << "  --btree-frequency <seconds> B-tree refresh frequency in seconds [default: 5]" << std::endl;
@@ -2714,6 +2730,7 @@ int main(int argc, char *argv[]) {
     double hotspot_access_prob = 0.8; // Probability of accessing hot accounts
     int ycsb_read_pct = 90; // YCSB read percentage; write percentage is 100 - read percentage
     int ycsb_txn_length = 10;
+    int ycsb_elog_pct = -1; // Unset: create and call only ycsb_multi_rw.
     std::string ycsb_rw_mode = "random";
     // execution mode
     bool use_sp = true; // default: use stored procedures
@@ -2956,6 +2973,12 @@ int main(int argc, char *argv[]) {
             } else {
                 std::cerr << "Error: --ycsb-read-pct requires a value" << std::endl;
                 print_usage(argv[0]);
+                return -1;
+            }
+        }
+        else if (arg == "--ycsb-elog-pct") {
+            if (i + 1 >= argc || !ycsb_mix::parse_pct(argv[++i], ycsb_elog_pct)) {
+                std::cerr << "Error: --ycsb-elog-pct requires an integer from 0 to 100." << std::endl;
                 return -1;
             }
         }
@@ -3458,6 +3481,16 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    const bool mixed_ycsb = ycsb_elog_pct >= 0;
+    if (mixed_ycsb && (Workload_Type != 1 || DB_TYPE != 0 || !use_sp || router_only)) {
+        std::cerr << "Error: --ycsb-elog-pct requires PostgreSQL YCSB with stored procedures." << std::endl;
+        return -1;
+    }
+    if (mixed_ycsb) {
+        std::cout << "YCSB target mix: ycsb_multi_rw=" << ycsb_elog_pct
+                  << "% ycsb_multi_rw1=" << 100 - ycsb_elog_pct << "%" << std::endl;
+    }
+
     if ((Workload_Type == 2 || Workload_Type == 3) && !hotspot_fraction_specified) {
         hotspot_fraction = 1.0; // Preserve the original TPC-C hot range by default.
     }
@@ -3897,7 +3930,13 @@ int main(int argc, char *argv[]) {
                 if (use_sp) smallbank->create_smallbank_stored_procedures(conn0);
             } else if (Workload_Type == 1) {
                 ycsb->create_table(conn0);
-                if (use_sp) ycsb->create_ycsb_stored_procedures(conn0);
+                if (use_sp) {
+                    if (mixed_ycsb) {
+                        if (!ycsb->create_ycsb_stored_procedures(conn0, true)) return -1;
+                    } else {
+                        ycsb->create_ycsb_stored_procedures(conn0);
+                    }
+                }
             } else if (Workload_Type == 2 || Workload_Type == 3) {
                 tpcc->create_table(conn0);
                 if (use_sp) {
@@ -4337,6 +4376,7 @@ int main(int argc, char *argv[]) {
 
     // !Start the transaction threads
     std::vector<std::vector<double>> worker_latencies(ComputeNodeCount * worker_threads);
+    std::vector<ycsb_mix::WorkerStats> mix_stats(mixed_ycsb ? worker_latencies.size() : 0);
     std::vector<std::vector<double>> worker_fetch_latencies(ComputeNodeCount * worker_threads);
     std::vector<std::vector<double>> worker_complete_latencies(ComputeNodeCount * worker_threads);
     std::vector<std::vector<double>> worker_raw_complete_latencies(ComputeNodeCount * worker_threads);
@@ -4403,8 +4443,11 @@ int main(int argc, char *argv[]) {
                         std::cerr << "Error: MySQL client support is not compiled in." << std::endl;
                         exit(-1);
 #endif
+                    } else if (mixed_ycsb) {
+                        db_conn_threads.emplace_back(run_ycsb_txns_sp<true>, params, logger_,
+                                                     ycsb_elog_pct, &mix_stats[i * worker_threads + j]);
                     } else {
-                        db_conn_threads.emplace_back(run_ycsb_txns_sp, params, logger_);
+                        db_conn_threads.emplace_back(run_ycsb_txns_sp<false>, params, logger_, -1, nullptr);
                     }
                 }
                 else assert(false && "Only support YCSB with stored procedures!");
@@ -4726,6 +4769,27 @@ int main(int argc, char *argv[]) {
         std::cout.precision(latency_output_precision);
     } else {
         std::cout << "No transactions recorded after warmup for latency stats." << std::endl;
+    }
+
+    if (mixed_ycsb) {
+        // Group by requested function, not by the log that ultimately won.
+        for (bool original : {true, false}) {
+            ycsb_mix::Samples total;
+            for (const auto& worker : mix_stats) {
+                const auto& samples = original ? worker.original : worker.native;
+                total.count += samples.count;
+                total.total_ms += samples.total_ms;
+            }
+            std::ostringstream line;
+            line << std::fixed << std::setprecision(4)
+                 << "YCSB mix (after warmup): function=" << (original ? "ycsb_multi_rw" : "ycsb_multi_rw1")
+                 << " count=" << total.count
+                 << " share_pct=" << (total_size ? 100.0 * total.count / total_size : 0.0)
+                 << " mean_ms=";
+            if (total.count) line << total.total_ms / total.count;
+            else line << "N/A";
+            std::cout << line.str() << std::endl;
+        }
     }
 
     // --- Batch Start to Complete Latency Statistics (After Warmup) ---

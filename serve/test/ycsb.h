@@ -206,7 +206,7 @@ public:
 
     bool random_rw_mode_enabled() const { return rw_mode_ == RwMode::RANDOM; }
 
-    void create_ycsb_stored_procedures(pqxx::connection* conn);
+    bool create_ycsb_stored_procedures(pqxx::connection* conn, bool mixed = false);
     void create_table_mysql(const MySQLConnInfo& info);
     void load_data_mysql(const MySQLConnInfo& info);
     void create_ycsb_stored_procedures_mysql(const MySQLConnInfo& info);
