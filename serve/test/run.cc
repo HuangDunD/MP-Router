@@ -1431,9 +1431,10 @@ void run_ycsb_txns_sp(thread_params* params, Logger* logger_,
 
             double current_time_ms = end_time.tv_sec * 1000.0 + end_time.tv_nsec / 1000000.0;
             if (should_record_after_warmup_latency(database_committed)) {
-                if(params->latency_record) params->latency_record->push_back(exec_time);
-                if constexpr (Mixed)
-                    (original ? mix_stats->original : mix_stats->native).add(exec_time);
+                if (params->latency_record) {
+                    params->latency_record->push_back(exec_time);
+                    if constexpr (Mixed) mix_stats->original.push_back(original);
+                }
                 double latency_start_ms = latency_start_time_ms(txn_entry);
                 record_complete_latency(params, txn_entry, current_time_ms);
                 if (params->virtual_arrival_latency_record && txn_entry->virtual_arrival_time > 0) {
@@ -4384,6 +4385,7 @@ int main(int argc, char *argv[]) {
     // pre-reserve some space to avoid frequent reallocations, e.g. 1M per thread
     if (!router_only) {
         for(auto& v : worker_latencies) v.reserve(1000000);
+        for(auto& worker : mix_stats) worker.original.reserve(1000000);
         for(auto& v : worker_fetch_latencies) v.reserve(1000000);
         for(auto& v : worker_complete_latencies) v.reserve(1000000);
         for(auto& v : worker_raw_complete_latencies) v.reserve(1000000);
@@ -4773,21 +4775,35 @@ int main(int argc, char *argv[]) {
 
     if (mixed_ycsb) {
         // Group by requested function, not by the log that ultimately won.
+        // Reuse the overall report's buffer and pool samples across workers.
         for (bool original : {true, false}) {
-            ycsb_mix::Samples total;
-            for (const auto& worker : mix_stats) {
-                const auto& samples = original ? worker.original : worker.native;
-                total.count += samples.count;
-                total.total_ms += samples.total_ms;
+            all_latencies.clear();
+            double sum = 0;
+            for (size_t w = 0; w < mix_stats.size(); ++w) {
+                const auto& tags = mix_stats[w].original;
+                const auto& samples = worker_latencies[w];
+                assert(tags.size() == samples.size());
+                for (size_t i = 0; i < tags.size(); ++i) {
+                    if (tags[i] != original) continue;
+                    all_latencies.push_back(samples[i]);
+                    sum += samples[i];
+                }
             }
+            const size_t count = all_latencies.size();
             std::ostringstream line;
             line << std::fixed << std::setprecision(4)
                  << "YCSB mix (after warmup): function=" << (original ? "ycsb_multi_rw" : "ycsb_multi_rw1")
-                 << " count=" << total.count
-                 << " share_pct=" << (total_size ? 100.0 * total.count / total_size : 0.0)
+                 << " count=" << count
+                 << " share_pct=" << (total_size ? 100.0 * count / total_size : 0.0)
                  << " mean_ms=";
-            if (total.count) line << total.total_ms / total.count;
-            else line << "N/A";
+            if (count) {
+                std::sort(all_latencies.begin(), all_latencies.end());
+                line << sum / count
+                     << " p95_ms=" << all_latencies[static_cast<size_t>(count * 0.95)]
+                     << " p99_ms=" << all_latencies[static_cast<size_t>(count * 0.99)];
+            } else {
+                line << "N/A p95_ms=N/A p99_ms=N/A";
+            }
             std::cout << line.str() << std::endl;
         }
     }

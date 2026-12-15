@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace ycsb_mix {
 
@@ -28,19 +29,9 @@ inline bool use_original(uint64_t id, int pct) {
     return (id ^ (id >> 31)) % 100 < static_cast<uint64_t>(pct);
 }
 
-struct Samples {
-    uint64_t count = 0;
-    double total_ms = 0;
-
-    void add(double ms) {
-        ++count;
-        total_ms += ms;
-    }
-};
-
 struct alignas(64) WorkerStats {
-    Samples original;
-    Samples native;
+    // One tag per existing latency sample, in the same order.
+    std::vector<uint8_t> original;
 };
 
 } // namespace ycsb_mix

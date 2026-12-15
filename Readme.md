@@ -165,8 +165,8 @@ Each request keeps its assignment across retries. The requested percentage
 is not the percentage of commits protected by the logical log.
 
 The two `YCSB mix (after warmup)` lines report counts, observed shares and
-mean latency by function for the same samples as the overall latency report.
-An empty group has `mean_ms=N/A`.
+mean, P95 and P99 latency (ms) by function, using the same post-warmup
+samples as the overall report. Empty groups report `N/A` for all latencies.
 
 ### 7.2 Example Run Command
 
